@@ -1026,8 +1026,7 @@ def main():
                 labels_tensor = torch.tensor(raw_test_labels, dtype=torch.long)
 
             if len(feature_tensors) > 0:
-                test_dataset = MultiModalDataset(feature_tensors, labels_tensor)
-                test_loader_global = test_loader_global = create_dataloader(
+                test_loader_global = create_dataloader(
                     {k: v.numpy() for k, v in feature_tensors.items()},
                     labels_tensor.numpy(),
                     args.batch_size,

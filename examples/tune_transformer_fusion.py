@@ -4,16 +4,18 @@ Hyperparameter tuning script for multimodal transformer fusion model using Optun
 
 This script tunes the transformer fusion model hyperparameters:
 - embed_dim: Embedding dimension (64, 128, 256, 512)
-- num_heads: Number of attention heads (4, 8, 16)
+- num_heads: Number of attention heads (4, 8)
 - num_layers: Number of transformer layers (2-6)
 - lr: Learning rate
 - batch_size: Training batch size
+- dropout: Dropout probability
 
 Usage:
     python examples/tune_transformer_fusion.py --data_dir /path/to/data --n_trials 50
     
-    # With CUDA and custom epochs
-    python examples/tune_transformer_fusion.py --device cuda --num_epochs 75 --n_trials 100
+    # With pretrained embeddings (recommended):
+    python examples/tune_transformer_fusion.py --use_pretrained_features \
+        --pretrained_features_dir pretrained_features --device cuda --n_trials 50
 """
 
 import os
@@ -30,8 +32,9 @@ import torch.nn as nn
 import torch.optim as optim
 import optuna
 from pathlib import Path
-from sklearn.model_selection import StratifiedKFold, train_test_split
+from sklearn.model_selection import StratifiedKFold
 from sklearn.metrics import accuracy_score, f1_score
+from sklearn.preprocessing import StandardScaler
 
 # Add parent directory to path for imports
 sys.path.append(str(Path(__file__).parent.parent))
@@ -110,22 +113,7 @@ def ensure_writable_db(db_path):
 
 
 def load_pretrained_embeddings(embeddings_dir, modalities=None):
-    """Load pretrained encoder embeddings from numpy files.
-    
-    Expected structure:
-        embeddings_dir/
-            GeneExpr_embeddings.npy
-            miRNA_embeddings.npy
-            ...
-            labels.npy
-            case_ids.npy (optional)
-    
-    Returns:
-        data: Dict of numpy arrays {modality: embeddings}
-        labels: numpy array of encoded labels
-        modality_dims: Dict {modality: embed_dim}
-        case_ids: numpy array of case IDs (or None if not found)
-    """
+    """Load pretrained encoder embeddings from numpy files."""
     embeddings_dir = Path(embeddings_dir)
     
     if modalities is None:
@@ -135,7 +123,6 @@ def load_pretrained_embeddings(embeddings_dir, modalities=None):
     modality_dims = {}
     
     for modality in modalities:
-        # Check both the old flat format and the new train_embeddings format
         emb_path = embeddings_dir / f"{modality}_embeddings.npy"
         train_emb_path = embeddings_dir / f"{modality}_train_embeddings.npy"
         
@@ -154,15 +141,13 @@ def load_pretrained_embeddings(embeddings_dir, modalities=None):
         else:
             log.warning(f"Embeddings file not found for {modality}: {emb_path} or {train_emb_path}")
     
-    # Load labels
     labels_path = embeddings_dir / "train_labels.npy"
     if not labels_path.exists():
         labels_path = embeddings_dir / "labels.npy"
     
     if labels_path.exists():
-        labels = np.load(labels_path, allow_pickle=True)  # String labels need allow_pickle
-        # If labels are strings, encode them
-        if labels.dtype.kind in ('U', 'S', 'O'):  # Unicode, byte string, or object
+        labels = np.load(labels_path, allow_pickle=True)
+        if labels.dtype.kind in ('U', 'S', 'O'):
             from sklearn.preprocessing import LabelEncoder
             le = LabelEncoder()
             labels = le.fit_transform(labels)
@@ -171,7 +156,6 @@ def load_pretrained_embeddings(embeddings_dir, modalities=None):
         log.error(f"Labels file not found: {labels_path}")
         return None, None, None, None
     
-    # Load case_ids (optional, for debugging/tracing)
     case_ids_path = embeddings_dir / "train_case_ids.npy"
     if not case_ids_path.exists():
         case_ids_path = embeddings_dir / "case_ids.npy"
@@ -216,6 +200,7 @@ def load_multiomics_data(data_dir, modalities=None):
             
             # Handle NaN values with median imputation
             col_medians = np.nanmedian(features, axis=0)
+            col_medians = np.nan_to_num(col_medians, nan=0.0)
             nan_mask = np.isnan(features)
             for col_idx in range(features.shape[1]):
                 features[nan_mask[:, col_idx], col_idx] = col_medians[col_idx]
@@ -228,7 +213,6 @@ def load_multiomics_data(data_dir, modalities=None):
             
             log.info(f"  Loaded {features.shape[0]} samples with {features.shape[1]} features")
     
-    # Encode labels
     if labels is not None:
         from sklearn.preprocessing import LabelEncoder
         le = LabelEncoder()
@@ -329,33 +313,26 @@ def objective(trial, args, data, labels, modality_dims, n_classes, device):
     
     log.info(f"--- Starting Trial {trial.number} ---")
     
-    # Hyperparameters to tune
-    # For pretrained embeddings (typically 264-dim), use smaller embed_dim values
-    # to avoid inefficient projection (264 -> 512 -> 512)
     max_input_dim = max(modality_dims.values())
-    if max_input_dim <= 300:  # Pretrained embeddings (e.g., 264-dim)
-        embed_dim_choices = [64, 128, 256]  # Skip 512 - wasteful for small inputs
+    if max_input_dim <= 300:
+        embed_dim_choices = [64, 128, 256]
     else:
         embed_dim_choices = [64, 128, 256, 512]
     
     embed_dim = trial.suggest_categorical('embed_dim', embed_dim_choices)
     num_heads = trial.suggest_categorical('num_heads', [4, 8])
-    num_layers = trial.suggest_int('num_layers', 2, 6)
+    num_layers = trial.suggest_int('num_layers', 1, 4)
     lr = trial.suggest_float('lr', 1e-5, 1e-2, log=True)
     batch_size = trial.suggest_categorical('batch_size', [16, 32, 64])
     dropout = trial.suggest_float('dropout', 0.1, 0.5)
     
-    # Ensure embed_dim is divisible by num_heads
-    while embed_dim % num_heads != 0:
-        num_heads = num_heads // 2
-        if num_heads < 2:
-            num_heads = 2
-            break
+    # Prune incompatible (embed_dim, num_heads) pairs instead of mutating silently
+    if embed_dim % num_heads != 0:
+        raise optuna.TrialPruned()
     
     log.info(f"Trial {trial.number} params: embed_dim={embed_dim}, num_heads={num_heads}, "
              f"num_layers={num_layers}, lr={lr:.6f}, batch_size={batch_size}, dropout={dropout:.2f}")
     
-    # K-Fold cross-validation
     n_splits = 3
     skf = StratifiedKFold(n_splits=n_splits, shuffle=True, random_state=RANDOM_STATE)
     fold_scores = []
@@ -366,17 +343,21 @@ def objective(trial, args, data, labels, modality_dims, n_classes, device):
         
         log.info(f"  Fold {fold + 1}/{n_splits}")
         
-        # Split data
-        train_data = {k: v[train_idx] for k, v in data.items()}
-        val_data = {k: v[val_idx] for k, v in data.items()}
+        train_data = {k: v[train_idx].copy() for k, v in data.items()}
+        val_data = {k: v[val_idx].copy() for k, v in data.items()}
         train_labels = labels[train_idx]
         val_labels = labels[val_idx]
         
-        # Create dataloaders
+        # Match train_transformer_fusion.py: standardize raw features inside each fold
+        if not args.use_pretrained_features and not args.no_standardize:
+            for k in train_data:
+                scaler = StandardScaler()
+                train_data[k] = scaler.fit_transform(train_data[k]).astype(np.float32)
+                val_data[k] = scaler.transform(val_data[k]).astype(np.float32)
+        
         train_loader = create_dataloader(train_data, train_labels, batch_size, shuffle=True)
         val_loader = create_dataloader(val_data, val_labels, batch_size, shuffle=False)
         
-        # Create model
         model = MultimodalFusionClassifier(
             modality_dims=modality_dims,
             embed_dim=embed_dim,
@@ -387,10 +368,9 @@ def objective(trial, args, data, labels, modality_dims, n_classes, device):
         )
         model.to(device)
         
-        criterion = nn.CrossEntropyLoss()
-        optimizer = optim.Adam(model.parameters(), lr=lr)
+        criterion = nn.CrossEntropyLoss(label_smoothing=0.05)
+        optimizer = optim.AdamW(model.parameters(), lr=lr, weight_decay=1e-2)
         
-        # Training loop
         best_f1 = 0
         patience_counter = 0
         patience = args.patience
@@ -408,13 +388,12 @@ def objective(trial, args, data, labels, modality_dims, n_classes, device):
             else:
                 patience_counter += 1
             
-            # Early stopping
             if patience > 0 and patience_counter >= patience:
                 log.info(f"    Early stopping at epoch {epoch + 1}")
                 break
             
-            # Report intermediate results for pruning
-            trial.report(val_f1, epoch)
+            # Unique step per fold so Fold 2/3 don't overwrite Fold 1 in the pruner
+            trial.report(val_f1, fold * args.num_epochs + epoch)
             
             if trial.should_prune():
                 raise optuna.TrialPruned()
@@ -422,7 +401,6 @@ def objective(trial, args, data, labels, modality_dims, n_classes, device):
         fold_scores.append(best_f1)
         log.info(f"    Fold {fold + 1} best F1: {best_f1:.4f}")
         
-        # Clean up
         del model
         torch.cuda.empty_cache() if torch.cuda.is_available() else None
     
@@ -447,16 +425,9 @@ def main():
   
   # Use pretrained encoder embeddings (recommended)
   python examples/tune_transformer_fusion.py --use_pretrained_features \
-      --pretrained_features_dir pretrained_features_mlp_264dim --n_trials 50
-  
-  # Custom epochs per trial
-  python examples/tune_transformer_fusion.py --num_epochs 75 --n_trials 100
-  
-  # Continue existing study
-  python examples/tune_transformer_fusion.py --study_name my_study --n_trials 20
+      --pretrained_features_dir pretrained_features --n_trials 50
         """)
     
-    # Data configuration
     data_args = parser.add_argument_group('data configuration')
     data_args.add_argument('--data_dir', type=str, default=None,
                           help='Directory with parquet files (default: from SOURCE_DIR env)')
@@ -467,8 +438,9 @@ def main():
     data_args.add_argument('--modalities', type=str, nargs='+', 
                           default=['GeneExpr', 'miRNA', 'Meth', 'CNV', 'Prot'],
                           help='Modalities to use (default: GeneExpr miRNA Meth CNV Prot)')
+    data_args.add_argument('--no_standardize', action='store_true',
+                          help='Disable StandardScaler on raw features (not recommended)')
     
-    # Tuning configuration
     tuning_args = parser.add_argument_group('tuning parameters')
     tuning_args.add_argument('--n_trials', type=int, default=50,
                             help='Number of Optuna trials (default: 50)')
@@ -479,7 +451,6 @@ def main():
     tuning_args.add_argument('--study_name', type=str, default=None,
                             help='Custom study name (auto-generated if not provided)')
     
-    # System configuration
     system_args = parser.add_argument_group('system configuration')
     system_args.add_argument('--device', type=str,
                             default='cuda' if torch.cuda.is_available() else 'cpu',
@@ -487,7 +458,6 @@ def main():
     system_args.add_argument('--seed', type=int, default=42,
                             help='Random seed (default: 42)')
     
-    # Logging configuration
     log_args = parser.add_argument_group('logging configuration')
     log_args.add_argument('--verbose', action='store_true',
                          help='Enable verbose output')
@@ -500,16 +470,13 @@ def main():
     
     args = parser.parse_args()
     
-    # Setup
     signal.signal(signal.SIGINT, handle_interruption)
     signal.signal(signal.SIGTERM, handle_interruption)
     set_seed(args.seed)
     
-    # Device
     device = torch.device(args.device)
     log.info(f"Using device: {device}")
     
-    # Load data - either pretrained embeddings or raw features
     if args.use_pretrained_features:
         if not args.pretrained_features_dir:
             log.error("--pretrained_features_dir is required when using --use_pretrained_features")
@@ -521,7 +488,7 @@ def main():
         data_dir = args.data_dir or SOURCE_DIR
         log.info(f"Loading raw data from: {data_dir}")
         data, labels, modality_dims = load_multiomics_data(data_dir, args.modalities)
-        case_ids = None  # Raw data loader doesn't return case_ids
+        case_ids = None
         data_source = "raw_features"
     
     if not data or labels is None:
@@ -532,15 +499,12 @@ def main():
     log.info(f"Loaded {len(data)} modalities, {len(labels)} samples, {n_classes} classes")
     log.info(f"Modality dimensions: {modality_dims}")
     
-    # Study name - include data source type
     study_name = args.study_name or f'transformer_fusion_{data_source}_{args.num_epochs}ep'
     log.info(f"Study name: {study_name}")
     
-    # Database
     writable_db = ensure_writable_db(OPTUNA_DB_PATH)
     storage = f"sqlite:///{writable_db}" if writable_db != ":memory:" else None
     
-    # Initialize wandb if requested
     wandb_callback = None
     if args.use_wandb:
         try:
@@ -556,7 +520,6 @@ def main():
         except Exception as e:
             log.warning(f"Failed to initialize wandb: {e}")
     
-    # Create study
     study = optuna.create_study(
         direction='maximize',
         study_name=study_name,
@@ -569,7 +532,6 @@ def main():
     existing_trials = len(study.trials)
     log.info(f"Study has {existing_trials} existing trials")
     
-    # Run optimization
     callbacks = [wandb_callback] if wandb_callback else []
     
     def interruption_callback(study, trial):
@@ -587,7 +549,6 @@ def main():
     except KeyboardInterrupt:
         log.warning("Optimization interrupted by user")
     
-    # Results
     log.info("\n" + "="*80)
     log.info("Hyperparameter Tuning Complete")
     log.info("="*80)
@@ -597,11 +558,10 @@ def main():
             best_trial = study.best_trial
             log.info(f"\nBest trial: {best_trial.number}")
             log.info(f"Best F1 score: {best_trial.value:.4f}")
-            log.info(f"Best parameters:")
+            log.info("Best parameters:")
             for key, value in best_trial.params.items():
                 log.info(f"  {key}: {value}")
             
-            # Save best config
             results_dir = Path(TUNING_RESULTS_DIR)
             results_dir.mkdir(parents=True, exist_ok=True)
             
