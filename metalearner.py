@@ -958,7 +958,8 @@ def main():
             log.info(f"Final evaluation: X_base_test shape={X_base_test.shape}, X_mask_test shape={X_mask_test.shape}")
             if X_base_test.shape != X_mask_test.shape:
                 raise ValueError(f"Shape mismatch before final predict: base_preds {X_base_test.shape} vs mask {X_mask_test.shape}")
-            test_predictions = final_model.predict((X_base_test, X_mask_test))
+            test_probabilities = final_model.predict_proba((X_base_test, X_mask_test))
++           test_predictions = _np.argmax(test_probabilities, axis=1)
             test_accuracy = accuracy_score(y_meta_test.values, test_predictions)
             log.info(f"Final Test Accuracy: {test_accuracy:.4f}")
 
@@ -1039,6 +1040,12 @@ def main():
             preds_file = os.path.join(OUTPUT_DIR, 'final_predictions.csv')
             preds_df.to_csv(preds_file, index=False)
             log.info(f"Final predictions saved to '{preds_file}'")
+            probs_df = preds_df.copy()
++           for class_idx, class_name in enumerate(le.classes_):
++                probs_df[f'prob_{class_name}'] = test_probabilities[:, class_idx]
++           probs_file = os.path.join(OUTPUT_DIR, 'final_probabilities.csv')
++           probs_df.to_csv(probs_file, index=False)
++           log.info(f"Final probabilities saved to '{probs_file}'")
         else:
             log.info("--- Skipping Evaluation: Testing is delegated to inference.py ---")
 
