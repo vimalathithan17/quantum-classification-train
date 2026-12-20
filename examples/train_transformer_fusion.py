@@ -1027,7 +1027,12 @@ def main():
 
             if len(feature_tensors) > 0:
                 test_dataset = MultiModalDataset(feature_tensors, labels_tensor)
-                test_loader_global = DataLoader(test_dataset, batch_size=args.batch_size, shuffle=False)
+                test_loader_global = test_loader_global = create_dataloader(
+                    {k: v.numpy() for k, v in feature_tensors.items()},
+                    labels_tensor.numpy(),
+                    args.batch_size,
+                    shuffle=False,
+                )
                 val_loss, val_acc, val_preds, val_labels, metrics_dict = evaluate(
                      model, test_loader_global, criterion, device, n_classes=num_classes
                 )
