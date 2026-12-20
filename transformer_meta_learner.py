@@ -306,8 +306,13 @@ def main():
         torch.save(best_model.state_dict(), model_path)
         log.info(f"Final model weights saved to {model_path}!")
 
-        # Since validation == global test set, we just evaluate it once here to get final metrics
-        _, test_metrics, test_preds = evaluate_model(best_model, val_data, y_val_tensor, n_classes)
+        # Since validation == global test set, compute final logits/probabilities once
+        best_model.eval()
+        with torch.no_grad():
+            test_logits, _ = best_model(val_data)
+            test_probabilities = torch.softmax(test_logits, dim=1).cpu().numpy()
+        test_preds = np.argmax(test_probabilities, axis=1)
+        _, test_metrics = get_target_metric(y_val_tensor.cpu().numpy(), test_preds, n_classes)
         
         log.info("--- Generating Test Set Confusion Matrix Diagram ---")
         test_cm = confusion_matrix(y_meta_test, test_preds, labels=list(range(n_classes)))
@@ -330,6 +335,32 @@ def main():
         log.info(f"  -> Weighted S:     {test_metrics['specificity_weighted']:.4f}")
         log.info(f"  -> Weighted F1:    {test_metrics['f1_weighted']:.4f}")
         log.info(f"\nClassification Report:\n{classification_report(y_meta_test, test_preds)}")
+
+        # Save final predictions, unrounded probabilities, and metrics JSON
+        preds_df = pd.DataFrame({
+            'case_id': X_meta_test.index,
+            'true_class': le.inverse_transform(y_meta_test.values),
+            'predicted_class': le.inverse_transform(test_preds),
+        })
+        preds_file = os.path.join(OUTPUT_DIR, 'final_predictions.csv')
+        preds_df.to_csv(preds_file, index=False)
+        log.info(f"Final predictions saved to '{preds_file}'")
+
+        probs_df = preds_df.copy()
+        for class_idx, class_name in enumerate(le.classes_):
+            probs_df[f'prob_{class_name}'] = test_probabilities[:, class_idx]
+        probs_file = os.path.join(OUTPUT_DIR, 'final_probabilities.csv')
+        probs_df.to_csv(probs_file, index=False)
+        log.info(f"Final probabilities saved to '{probs_file}'")
+
+        metrics_json = {
+            k: float(v) for k, v in test_metrics.items()
+            if isinstance(v, (int, float, np.integer, np.floating))
+        }
+        metrics_path = os.path.join(OUTPUT_DIR, 'test_metrics.json')
+        with open(metrics_path, 'w') as f:
+            json.dump(metrics_json, f, indent=2)
+        log.info(f"Saved comprehensive metrics to {metrics_path}")
         
         if args.use_wandb:
             wandb_metrics = {f"test/{k}": float(v) for k, v in test_metrics.items() if isinstance(v, (int, float))}
