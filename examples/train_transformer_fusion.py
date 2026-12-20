@@ -1096,7 +1096,7 @@ def main():
             'specificity_weighted': metrics_dict['specificity_weighted']
         }
         # Save confusion matrix separately
-        np.asarray(metrics_dict['confusion_matrix'], dtype=float)
+        cm = np.asarray(metrics_dict['confusion_matrix'], dtype=float)
         cm_path = output_dir / 'confusion_matrix.csv'
         pd.DataFrame(cm).to_csv(cm_path, index=False)
         print(f"Confusion matrix saved to: {cm_path}")
