@@ -53,8 +53,8 @@ def load_pretrained_features(features_dir, modalities=None, label_encoder=None):
     Load pretrained features from extracted embeddings.
     
     Supports two formats:
-    1. Split format (preferred, no leakage): {modality}_train_embeddings.npy, {modality}_test_embeddings.npy
-    2. Combined format (legacy, warns about leakage): {modality}_embeddings.npy
+1. Split format (preferred, no leakage): {modality}_train_embeddings.npy, {modality}_test_embeddings.npy
+2. Combined format (legacy, warns about leakage): {modality}_embeddings.npy
     
     Args:
         features_dir: Directory containing *_embeddings.npy files
@@ -63,8 +63,8 @@ def load_pretrained_features(features_dir, modalities=None, label_encoder=None):
         
     Returns:
         Tuple of (data_dict, labels, modality_dims, case_ids, is_split)
-        - If is_split=True: data_dict contains 'train' and 'test' keys with modality sub-dicts
-        - If is_split=False: data_dict contains modality keys directly (legacy format)
+- If is_split=True: data_dict contains 'train' and 'test' keys with modality sub-dicts
+- If is_split=False: data_dict contains modality keys directly (legacy format)
     """
     features_dir = Path(features_dir)
     
@@ -689,39 +689,32 @@ def main():
         train_labels = base_train_labels[train_idx]
         val_labels = base_train_labels[val_idx]
     else:
-        # Legacy path: split into train/test, then split train into train/val.
+        # Raw mode: global_train is already separate from global_test,
+        # so split all samples directly into train/val without wasting 20% on an unused test split.
         num_classes = len(np.unique(labels))
         print(f"\nNumber of classes: {num_classes}")
 
-        print(f"\nSplitting data (test_size={args.test_size}, val_size={args.val_size}, seed={args.seed})...")
+        print(f"\nSplitting global_train into train/val (val_size={args.val_size}, seed={args.seed})...")
         indices = np.arange(len(labels))
-        train_full_idx, test_idx = train_test_split(
+        train_idx, val_idx = train_test_split(
             indices,
-            test_size=args.test_size,
+            test_size=args.val_size,
             random_state=args.seed,
             stratify=labels
         )
 
-        train_full_data = {k: v[train_full_idx] for k, v in data.items()}
-        train_full_labels = labels[train_full_idx]
-
-        train_sub_idx, val_sub_idx = train_test_split(
-            np.arange(len(train_full_labels)),
-            test_size=args.val_size,
-            random_state=args.seed,
-            stratify=train_full_labels
-        )
-
-        train_data = {k: v[train_sub_idx] for k, v in train_full_data.items()}
-        val_data = {k: v[val_sub_idx] for k, v in train_full_data.items()}
-        train_labels = train_full_labels[train_sub_idx]
-        val_labels = train_full_labels[val_sub_idx]
-        test_data = {k: v[test_idx] for k, v in data.items()}
-        test_labels = labels[test_idx]
+        train_data = {k: v[train_idx] for k, v in data.items()}
+        val_data = {k: v[val_idx] for k, v in data.items()}
+        train_labels = labels[train_idx]
+        val_labels = labels[val_idx]
+        # Separate copy for fallback loader so val_data is not double-standardized below
+        test_data = {k: v.copy() for k, v in val_data.items()}
+        test_labels = val_labels.copy()
     
     # Standardize AFTER split to avoid data leakage (fit on train only)
     if not args.no_standardize and not args.use_pretrained_features:
         from sklearn.preprocessing import StandardScaler
+        assert val_data is not test_data, "val_data and test_data must not share the same dict reference"
         print("\nStandardizing features (fit on training data only to avoid leakage)...")
         scalers = {}
         for modality in train_data:
@@ -732,18 +725,20 @@ def main():
             scalers[modality] = scaler
             print(f"  {modality}: standardized (train fit, val/test transform)")
     
-    total_samples = len(train_labels) + len(val_labels) + len(test_labels)
+    total_samples = len(train_labels) + len(val_labels) + (len(test_labels) if is_pretrained_split else 0)
     print(f"\nTraining samples: {len(train_labels)} ({100*len(train_labels)/total_samples:.1f}%)")
     print(f"Validation samples: {len(val_labels)} ({100*len(val_labels)/total_samples:.1f}%)")
-    print(f"Test samples: {len(test_labels)} ({100*len(test_labels)/total_samples:.1f}%)")
+    if is_pretrained_split:
+        print(f"Test samples: {len(test_labels)} ({100*len(test_labels)/total_samples:.1f}%)")
     
     # Log class distribution
     unique_train, counts_train = np.unique(train_labels, return_counts=True)
     unique_val, counts_val = np.unique(val_labels, return_counts=True)
-    unique_test, counts_test = np.unique(test_labels, return_counts=True)
     print(f"Train class distribution: {dict(zip(unique_train.tolist(), counts_train.tolist()))}")
     print(f"Val class distribution: {dict(zip(unique_val.tolist(), counts_val.tolist()))}")
-    print(f"Test class distribution: {dict(zip(unique_test.tolist(), counts_test.tolist()))}")
+    if is_pretrained_split:
+        unique_test, counts_test = np.unique(test_labels, return_counts=True)
+        print(f"Test class distribution: {dict(zip(unique_test.tolist(), counts_test.tolist()))}")
     
     # Create dataloaders
     train_loader = create_dataloader(train_data, train_labels, args.batch_size, shuffle=True)
