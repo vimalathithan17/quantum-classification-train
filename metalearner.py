@@ -4,15 +4,20 @@ import json
 import time
 import shutil
 import random
+import inspect
 import argparse
+import itertools
 from math import sqrt
 
 import joblib
 import optuna
 import pandas as pd
 import numpy as _np  # alias to avoid shadowing pennylane.numpy
+from optuna.distributions import CategoricalDistribution, FloatDistribution, IntDistribution
+from optuna.samplers import BaseSampler
 from optuna.storages import JournalStorage
 from optuna.storages.journal import JournalFileBackend
+from optuna.trial import TrialState
 from sklearn.metrics import (
     accuracy_score,
     average_precision_score,
@@ -56,6 +61,89 @@ def set_seed(seed: int):
     except ImportError:
         pass
     log.info(f"Random seed set to {seed}")
+
+
+def _flag_passed(flag: str) -> bool:
+    """Return True if a CLI flag was explicitly provided (supports '--flag val' and '--flag=val')."""
+    return any(a == flag or a.startswith(flag + '=') for a in sys.argv[1:])
+
+
+def _dist_values(dist):
+    """Enumerate discrete values for a distribution, or return None if continuous."""
+    if isinstance(dist, CategoricalDistribution):
+        return list(dist.choices)
+    if isinstance(dist, IntDistribution):
+        return list(range(dist.low, dist.high + 1, dist.step))
+    if isinstance(dist, FloatDistribution) and dist.step is not None:
+        n = int(round((dist.high - dist.low) / dist.step))
+        return [round(dist.low + i * dist.step, 12) for i in range(n + 1)]
+    return None
+
+
+class UniqueAdaptiveSampler(BaseSampler):
+    """Wrap an adaptive Optuna sampler (e.g., TPESampler) to skip already-evaluated configs."""
+
+    def __init__(self, inner_sampler, search_space, max_retries=30, seed=42):
+        self._inner = inner_sampler
+        self._search_space = dict(search_space)
+        self._max_retries = int(max_retries)
+        self._rng = random.Random(seed)
+        self._keys = list(self._search_space.keys())
+        self._grid_vals = [_dist_values(self._search_space[k]) for k in self._keys]
+        self._all_discrete = all(v is not None for v in self._grid_vals)
+
+    def _key(self, params):
+        return tuple(
+            round(float(params[k]), 12) if isinstance(params[k], float) else params[k]
+            for k in self._keys
+        )
+
+    def infer_relative_search_space(self, study, trial):
+        return self._search_space
+
+    def sample_relative(self, study, trial, search_space):
+        seen = {
+            self._key(t.params)
+            for t in study.get_trials(deepcopy=False, states=(TrialState.COMPLETE, TrialState.RUNNING))
+            if t.number != trial.number and all(k in t.params for k in self._keys)
+        }
+
+        rel_space = self._inner.infer_relative_search_space(study, trial)
+        cand = {}
+        for _ in range(self._max_retries):
+            cand = dict(self._inner.sample_relative(study, trial, rel_space))
+            for name, dist in search_space.items():
+                if name not in cand:
+                    cand[name] = self._inner.sample_independent(study, trial, name, dist)
+            if self._key(cand) not in seen:
+                return cand
+
+        if self._all_discrete:
+            unseen = [
+                combo for combo in itertools.product(*self._grid_vals)
+                if self._key(dict(zip(self._keys, combo))) not in seen
+            ]
+            if not unseen:
+                study.stop()
+                raise RuntimeError("All unique combinations in search_space have been evaluated.")
+            picked = dict(zip(self._keys, self._rng.choice(unseen)))
+            log.info(f"Adaptive sampler hit {self._max_retries} duplicates; picked random unseen config: {picked}")
+            return picked
+
+        return cand
+
+    def sample_independent(self, study, trial, param_name, param_distribution):
+        return self._inner.sample_independent(study, trial, param_name, param_distribution)
+
+    def reseed_rng(self):
+        self._rng = random.Random()
+        self._inner.reseed_rng()
+
+    def before_trial(self, study, trial):
+        self._inner.before_trial(study, trial)
+
+    def after_trial(self, study, trial, state, values):
+        self._inner.after_trial(study, trial, state, values)
 
 
 # Environment-configurable directories
@@ -586,24 +674,27 @@ def _prepare_model_inputs(df, base_cols, indicator_cols, is_gated, include_indic
     return X_arr, input_cols
 
 
-def objective(trial, X_train, y_train, X_val, y_val, n_classes, args, indicator_cols=None):
-    """Defines one Optuna trial for tuning the meta-learner."""
-    log.info(f"--- Starting Trial {trial.number} ---")
+def objective(
+    trial,
+    params,
+    X_train,
+    y_train,
+    X_val,
+    y_val,
+    n_classes,
+    args,
+    indicator_cols=None,
+    fold_idx=0,
+    n_splits=4,
+):
+    """Run one CV fold evaluation using paired per-fold RNG seeds across configs."""
+    fold_seed = int(RANDOM_STATE + fold_idx)
+    set_seed(fold_seed)
 
-    candidate_models = args.tune_models if getattr(args, 'tune_models', None) else ['gated_standard', 'gated_reuploading']
-    params = {
-        'qml_model': trial.suggest_categorical('qml_model', candidate_models),
-        'learning_rate': float(args.learning_rate),
-        'steps': int(args.steps) if args.steps is not None else 100,
-    }
-
-    try:
-        min_layers = max(1, int(args.minlayers))
-        max_layers = max(min_layers, int(args.maxlayers))
-    except Exception:
-        min_layers, max_layers = 3, 6
-    params['n_layers'] = trial.suggest_int('n_layers', min_layers, max_layers)
-    log.info(f"Trial {trial.number} Parameters: {json.dumps(params, indent=2)}")
+    log.info(
+        f"--- Trial {trial.number} | fold={fold_idx + 1}/{n_splits} "
+        f"| seed={fold_seed} | params={json.dumps(params)} ---"
+    )
 
     X_train_df = X_train if isinstance(X_train, pd.DataFrame) else pd.DataFrame(X_train)
     X_val_df = X_val if isinstance(X_val, pd.DataFrame) else pd.DataFrame(X_val)
@@ -620,16 +711,20 @@ def objective(trial, X_train, y_train, X_val, y_val, n_classes, args, indicator_
 
     wandb_name = args.wandb_run_name
     if args.use_wandb and not wandb_name:
-        wandb_name = f"meta_{params['qml_model']}_q{n_qubits_effective}_l{params['n_layers']}_lr{params['learning_rate']:.4g}"
+        wandb_name = (
+            f"meta_{params['qml_model']}_q{n_qubits_effective}_l{params['n_layers']}"
+            f"_lr{params['learning_rate']:.4g}_wd{params['weight_decay']:.4g}"
+            f"_h{params['hidden_size']}_f{fold_idx}"
+        )
 
     model_params = {
         'n_qubits': n_qubits_effective,
-        'n_layers': params['n_layers'],
-        'learning_rate': params['learning_rate'],
-        'steps': params['steps'],
+        'n_layers': int(params['n_layers']),
+        'learning_rate': float(params['learning_rate']),
+        'steps': int(params['steps']),
         'n_classes': n_classes,
-        'hidden_size': args.hidden_size,
-        'weight_decay': args.weight_decay,
+        'hidden_size': int(params['hidden_size']),
+        'weight_decay': float(params['weight_decay']),
         'verbose': args.verbose,
         'validation_frac': args.validation_frac,
         'validation_frequency': args.validation_frequency,
@@ -639,40 +734,48 @@ def objective(trial, X_train, y_train, X_val, y_val, n_classes, args, indicator_
         'wandb_run_name': wandb_name,
     }
 
-    log.info(f"Trial {trial.number}: model={params['qml_model']} (gated={is_gated}), n_qubits={n_qubits_effective}, cols={input_cols}")
+    log.info(
+        f"Trial {trial.number} (fold {fold_idx + 1}/{n_splits}): "
+        f"model={params['qml_model']} (gated={is_gated}), n_qubits={n_qubits_effective}, "
+        f"L={params['n_layers']}, lr={params['learning_rate']}, "
+        f"wd={params['weight_decay']}, hidden={params['hidden_size']}"
+    )
     model = model_cls(**model_params)
     model.fit(X_fit, y_train.values)
 
     predictions = model.predict(X_eval)
     metrics = compute_metrics(y_val.values, predictions, n_classes)
-    log.info(f"Trial {trial.number}: metrics: f1_weighted={metrics['f1_weighted']:.4f}, acc={metrics['accuracy']:.4f}")
+    metrics_out = {k: float(v) for k, v in metrics.items()}
+    log.info(
+        f"Trial {trial.number} (fold {fold_idx + 1}/{n_splits}): "
+        f"f1_weighted={metrics_out['f1_weighted']:.4f}, acc={metrics_out['accuracy']:.4f}"
+    )
 
     trial_dir = os.path.join(OUTPUT_DIR, f"trial_{trial.number}")
     os.makedirs(trial_dir, exist_ok=True)
-    with open(os.path.join(trial_dir, "metrics.json"), 'w') as fh:
-        json.dump(metrics, fh, indent=2)
+    with open(os.path.join(trial_dir, f"fold_{fold_idx}_metrics.json"), 'w') as fh:
+        json.dump({'fold': int(fold_idx), 'seed': fold_seed, **metrics_out}, fh, indent=2)
 
-    trial.set_user_attr('metrics', metrics)
-    log.info(f"--- Trial {trial.number} Finished: f1_weighted = {metrics['f1_weighted']:.4f} ---")
-    return float(metrics['f1_weighted'])
+    return metrics_out
 
 
 def main():
     parser = argparse.ArgumentParser(
-        description="Train or tune gated or non-gated QML meta-learners for ensemble stacking",
+        description="Train or adaptively tune QML meta-learners with zero duplicate configs",
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog="""Examples:
-  # Direct train: Gated data-reuploading (9 qubits for 3 base learners, no Optuna)
-  python metalearner.py --mode train --preds_dir /kaggle/working/qml_preds_in \\
+  # 12-hour safe adaptive unique tuning (~8.5-9.7h tune + ~0.6-0.9h final train)
+  python metalearner.py --mode tune --preds_dir /kaggle/input/datasets/vimalathithand/metain5f \\
       --indicator_file indicator_features.parquet \\
-      --meta_model_type gated_reuploading --meta_n_layers 3 --learning_rate 0.5 --steps 100 \\
-      --validation_frac 0.2 --validation_frequency 20
+      --tune_models gated_reuploading --minlayers 2 --maxlayers 3 \\
+      --lr_choices 0.1 0.25 0.5 --wd_choices 0.0 0.001 0.01 --hidden_choices 8 16 \\
+      --n_trials 9 --n_startup_trials 4 --max_tune_hours 8.5 \\
+      --steps 61 --validation_frac 0.2 --validation_frequency 15
 
-  # Direct train: Non-gated data-reuploading ablation (9 qubits, pred_* only, no gating mask)
-  python metalearner.py --mode train --preds_dir /kaggle/working/qml_preds_in \\
+  # Final train: inherits ALL 5 tuned hyperparameters from best_metalearner_params.json
+  python metalearner.py --mode train --preds_dir /kaggle/input/datasets/vimalathithand/metain5f \\
       --indicator_file indicator_features.parquet \\
-      --meta_model_type reuploading --meta_n_layers 3 --learning_rate 0.5 --steps 100 \\
-      --validation_frac 0.2 --validation_frequency 20
+      --steps 150 --validation_frac 0.2 --validation_frequency 20
         """,
     )
 
@@ -685,45 +788,55 @@ def main():
     mode_args = parser.add_argument_group('operation mode')
     mode_args.add_argument('--mode', type=str, default='train', choices=['train', 'tune'],
                            help='Mode: train final model or tune hyperparameters (default: train)')
-    mode_args.add_argument('--n_trials', type=int, default=50,
-                           help='Number of Optuna trials for tuning (default: 50)')
+    mode_args.add_argument('--n_trials', type=int, default=9,
+                           help='Number of unique Optuna trials for tuning; capped to total grid size (default: 9)')
     mode_args.add_argument('--tune_models', nargs='+',
                            choices=list(MODEL_REGISTRY.keys()),
                            default=['gated_standard', 'gated_reuploading'],
                            help='Candidate models to search in tune mode')
     mode_args.add_argument('--skip_cross_validation', action='store_true',
-                           help='Reserved flag (CV is used by default in tune mode)')
+                           help='Reserved flag (4-fold stratified CV is used in tune mode)')
 
-    model_args = parser.add_argument_group('model parameters (override tuned values in train mode)')
+    model_args = parser.add_argument_group('model parameters (override tuned values only when explicitly passed)')
     model_args.add_argument('--meta_model_type', type=str,
                             choices=list(MODEL_REGISTRY.keys()), default=None,
                             help='Meta-learner type: gated_standard, gated_reuploading, standard, or reuploading')
     model_args.add_argument('--meta_n_qubits', type=int, default=None,
-                            help='Force number of qubits (default: len(input_cols))')
+                            help='Force number of qubits (default: len(input_cols) = 9 for 3 base learners)')
     model_args.add_argument('--meta_n_layers', type=int, default=None,
                             help='Force number of circuit layers')
     model_args.add_argument('--learning_rate', type=float, default=0.5,
-                            help='Learning rate for training (default: 0.5)')
+                            help='Learning rate for train mode when not overridden by tuned JSON (default: 0.5)')
     model_args.add_argument('--steps', type=int, default=None,
                             help='Training steps (default: 100)')
     model_args.add_argument('--hidden_size', type=int, default=16,
                             help='Hidden layer size in classical readout (default: 16)')
     model_args.add_argument('--weight_decay', type=float, default=0.0,
-                            help='L2 weight decay (default: 0.0)')
+                            help='L2 weight decay applied to loss in qml_models.py (default: 0.0)')
     model_args.add_argument('--include_indicators_as_qubits', action='store_true',
                             help='For non-gated models only: encode is_missing_* columns as extra qubits (slow: 2^n statevector)')
 
-    tuning_args = parser.add_argument_group('tuning parameters')
-    tuning_args.add_argument('--minlayers', type=int, default=3,
-                             help='Min layers for tuning search space (default: 3)')
-    tuning_args.add_argument('--maxlayers', type=int, default=6,
-                             help='Max layers for tuning search space (default: 6)')
+    tuning_args = parser.add_argument_group('adaptive unique tuning search space')
+    tuning_args.add_argument('--minlayers', type=int, default=2,
+                             help='Min circuit layers for tuning search space (default: 2)')
+    tuning_args.add_argument('--maxlayers', type=int, default=3,
+                             help='Max circuit layers for tuning search space (default: 3)')
+    tuning_args.add_argument('--lr_choices', nargs='+', type=float, default=[0.1, 0.25, 0.5],
+                             help='Discrete learning_rate choices for tuning (default: 0.1 0.25 0.5)')
+    tuning_args.add_argument('--wd_choices', nargs='+', type=float, default=[0.0, 1e-3, 1e-2],
+                             help='Discrete weight_decay choices for tuning (default: 0.0 0.001 0.01)')
+    tuning_args.add_argument('--hidden_choices', nargs='+', type=int, default=[8, 16],
+                             help='Discrete hidden_size choices for tuning (default: 8 16)')
+    tuning_args.add_argument('--n_startup_trials', type=int, default=4,
+                             help='Random exploration trials before TPE guides sampling (default: 4)')
+    tuning_args.add_argument('--max_tune_hours', type=float, default=None,
+                             help='Soft tuning wall-clock timeout in hours (checked between trials; e.g., 8.5 for 12h Kaggle cap)')
 
     train_args = parser.add_argument_group('training configuration')
     train_args.add_argument('--max_training_time', type=float, default=None,
-                            help='Max training hours (overrides --steps)')
+                            help='Max training hours per model fit (overrides --steps)')
     train_args.add_argument('--validation_frequency', type=int, default=25,
-                            help='Validation frequency in steps (default: 25; use 20 for steps=100 to include step 80, or steps=101 for step 100)')
+                            help='Validation frequency in steps (default: 25)')
     train_args.add_argument('--validation_frac', type=float, default=0.1,
                             help='Fraction of training data for internal validation during QML training (default: 0.1)')
     train_args.add_argument('--patience', type=int, default=None,
@@ -778,20 +891,98 @@ def main():
         log.error(f"Failed to save assembled meta-features: {e}")
 
     if args.mode == 'tune':
-        log.info(f"--- Starting Hyperparameter Tuning for Meta-Learner ({args.n_trials} trials) ---")
+        candidate_models = list(dict.fromkeys(args.tune_models or ['gated_standard', 'gated_reuploading']))
+        min_layers = max(1, int(args.minlayers))
+        max_layers = max(min_layers, int(args.maxlayers))
+        layer_values = list(range(min_layers, max_layers + 1))
+        lr_choices = list(dict.fromkeys(float(x) for x in args.lr_choices))
+        wd_choices = list(dict.fromkeys(float(x) for x in args.wd_choices))
+        hidden_choices = list(dict.fromkeys(int(x) for x in args.hidden_choices))
+        tune_steps = int(args.steps) if args.steps is not None else 100
+        n_splits = 4
+
+        search_space = {
+            'qml_model': CategoricalDistribution(candidate_models),
+            'n_layers': IntDistribution(min_layers, max_layers),
+            'learning_rate': CategoricalDistribution(lr_choices),
+            'weight_decay': CategoricalDistribution(wd_choices),
+            'hidden_size': CategoricalDistribution(hidden_choices),
+        }
+        total_unique = (
+            len(candidate_models)
+            * len(layer_values)
+            * len(lr_choices)
+            * len(wd_choices)
+            * len(hidden_choices)
+        )
+        n_startup = max(1, min(int(args.n_startup_trials), total_unique))
+
         study_name = 'qml_metalearner_tuning'
         writable_journal_path = ensure_writable_db(TUNING_JOURNAL_FILE)
         log.info(f"Using journal file: {writable_journal_path}")
 
+        tpe_kwargs = {'n_startup_trials': n_startup, 'seed': RANDOM_STATE}
+        if 'multivariate' in inspect.signature(optuna.samplers.TPESampler.__init__).parameters:
+            tpe_kwargs['multivariate'] = True
+        inner_sampler = optuna.samplers.TPESampler(**tpe_kwargs)
+        sampler = UniqueAdaptiveSampler(inner_sampler, search_space, max_retries=30, seed=RANDOM_STATE)
+
         storage = JournalStorage(JournalFileBackend(lock_obj=None, file_path=writable_journal_path))
-        study = optuna.create_study(direction='maximize', study_name=study_name, storage=storage, load_if_exists=True)
+        study = optuna.create_study(
+            direction='maximize',
+            study_name=study_name,
+            storage=storage,
+            sampler=sampler,
+            load_if_exists=True,
+        )
+
+        # Count unique completed configs inside the current search space
+        def _config_key(p):
+            return (
+                str(p.get('qml_model')),
+                int(p.get('n_layers')),
+                round(float(p.get('learning_rate')), 12),
+                round(float(p.get('weight_decay')), 12),
+                int(p.get('hidden_size')),
+            )
+
+        required_keys = set(search_space.keys())
+        completed_keys = {
+            _config_key(t.params)
+            for t in study.trials
+            if t.state == TrialState.COMPLETE and required_keys.issubset(t.params.keys())
+        }
+        remaining_unique = max(0, total_unique - len(completed_keys))
+        n_to_run = min(int(args.n_trials), remaining_unique)
+        timeout_sec = (float(args.max_tune_hours) * 3600.0) if args.max_tune_hours is not None else None
+
+        log.info(
+            f"--- Starting Unique Adaptive CV Tuning (TPE + dedup wrapper) ---\n"
+            f"  models={candidate_models} | n_layers={layer_values} | lr={lr_choices} | "
+            f"wd={wd_choices} | hidden={hidden_choices}\n"
+            f"  total_unique_combos={total_unique} | already_done={len(completed_keys)} | "
+            f"n_to_run={n_to_run} | n_startup_trials={n_startup} | steps={tune_steps} | "
+            f"max_tune_hours={args.max_tune_hours}"
+        )
+        if int(args.n_trials) > remaining_unique:
+            log.info(f"Capping trials from --n_trials={args.n_trials} to {remaining_unique} remaining unique config(s).")
 
         def cv_objective(trial):
-            skf = StratifiedKFold(n_splits=4, shuffle=True, random_state=RANDOM_STATE)
-            scores = []
-            for train_idx, val_idx in skf.split(X_meta_train, y_meta_train):
-                fold_score = objective(
+            params = {
+                'qml_model': trial.suggest_categorical('qml_model', candidate_models),
+                'n_layers': trial.suggest_int('n_layers', min_layers, max_layers),
+                'learning_rate': trial.suggest_categorical('learning_rate', lr_choices),
+                'weight_decay': trial.suggest_categorical('weight_decay', wd_choices),
+                'hidden_size': trial.suggest_categorical('hidden_size', hidden_choices),
+                'steps': tune_steps,
+            }
+
+            skf = StratifiedKFold(n_splits=n_splits, shuffle=True, random_state=RANDOM_STATE)
+            fold_metrics_list = []
+            for fold_idx, (train_idx, val_idx) in enumerate(skf.split(X_meta_train, y_meta_train)):
+                fm = objective(
                     trial,
+                    params,
                     X_meta_train.iloc[train_idx],
                     y_meta_train.iloc[train_idx],
                     X_meta_train.iloc[val_idx],
@@ -799,40 +990,185 @@ def main():
                     n_classes,
                     args,
                     indicator_cols,
+                    fold_idx=fold_idx,
+                    n_splits=n_splits,
                 )
-                scores.append(fold_score)
-            return float(_np.mean(scores))
+                fold_metrics_list.append({'fold': int(fold_idx), **fm})
 
-        study.optimize(cv_objective, n_trials=args.n_trials)
+            f1_vals = [m['f1_weighted'] for m in fold_metrics_list]
+            acc_vals = [m['accuracy'] for m in fold_metrics_list]
+            mean_f1w = float(_np.mean(f1_vals))
+            std_f1w = float(_np.std(f1_vals, ddof=1)) if len(f1_vals) > 1 else 0.0
+            mean_acc = float(_np.mean(acc_vals))
+            std_acc = float(_np.std(acc_vals, ddof=1)) if len(acc_vals) > 1 else 0.0
+
+            cv_summary = {
+                'trial_number': int(trial.number),
+                'params': params,
+                'n_splits': int(n_splits),
+                'cv_f1_weighted_mean': mean_f1w,
+                'cv_f1_weighted_std': std_f1w,
+                'cv_accuracy_mean': mean_acc,
+                'cv_accuracy_std': std_acc,
+                'folds': fold_metrics_list,
+            }
+            trial.set_user_attr('cv_summary', cv_summary)
+
+            trial_dir = os.path.join(OUTPUT_DIR, f"trial_{trial.number}")
+            os.makedirs(trial_dir, exist_ok=True)
+            with open(os.path.join(trial_dir, 'metrics.json'), 'w') as fh:
+                json.dump(cv_summary, fh, indent=2)
+
+            log.info(
+                f"=== Trial {trial.number} Complete | {params['qml_model']} L={params['n_layers']} "
+                f"lr={params['learning_rate']} wd={params['weight_decay']} h={params['hidden_size']} "
+                f"| CV f1_weighted={mean_f1w:.4f} +/- {std_f1w:.4f} "
+                f"| CV acc={mean_acc:.4f} +/- {std_acc:.4f} ==="
+            )
+            return mean_f1w
+
+        if n_to_run > 0:
+            t_tune_start = time.time()
+            study.optimize(cv_objective, n_trials=n_to_run, timeout=timeout_sec)
+            log.info(f"Optimization loop finished in {(time.time() - t_tune_start) / 3600.0:.2f} hrs.")
+        else:
+            log.warning("No remaining unique configs to run in this search space.")
+
+        # Collect completed trials strictly matching the current search space
+        trial_rows = []
+        for t in study.trials:
+            if t.state != TrialState.COMPLETE or t.value is None:
+                continue
+            if not required_keys.issubset(t.params.keys()):
+                continue
+            qm = str(t.params['qml_model'])
+            nl = int(t.params['n_layers'])
+            lr = float(t.params['learning_rate'])
+            wd = float(t.params['weight_decay'])
+            hs = int(t.params['hidden_size'])
+            if (
+                qm not in candidate_models
+                or nl not in layer_values
+                or round(lr, 12) not in {round(x, 12) for x in lr_choices}
+                or round(wd, 12) not in {round(x, 12) for x in wd_choices}
+                or hs not in hidden_choices
+            ):
+                continue
+            cv_sum = t.user_attrs.get('cv_summary', {})
+            trial_rows.append({
+                'trial_number': int(t.number),
+                'qml_model': qm,
+                'n_layers': nl,
+                'learning_rate': lr,
+                'weight_decay': wd,
+                'hidden_size': hs,
+                'cv_f1_weighted': float(t.value),
+                'cv_f1_weighted_fold_std': float(cv_sum.get('cv_f1_weighted_std', float('nan'))),
+                'cv_accuracy': float(cv_sum.get('cv_accuracy_mean', float('nan'))),
+                'cv_accuracy_fold_std': float(cv_sum.get('cv_accuracy_std', float('nan'))),
+            })
+
+        if not trial_rows:
+            raise RuntimeError(
+                f"No completed trials match the requested search space in {writable_journal_path}."
+            )
+
+        trials_df = (
+            pd.DataFrame(trial_rows)
+            .sort_values(
+                by=['cv_f1_weighted', 'cv_f1_weighted_fold_std', 'n_layers'],
+                ascending=[False, True, True],
+                na_position='last',
+            )
+            .reset_index(drop=True)
+        )
+        trials_csv = os.path.join(OUTPUT_DIR, 'tuning_trials.csv')
+        trials_df.to_csv(trials_csv, index=False)
+
+        best_row = trials_df.iloc[0]
+        best_params = {
+            'qml_model': str(best_row['qml_model']),
+            'n_layers': int(best_row['n_layers']),
+            'learning_rate': float(best_row['learning_rate']),
+            'weight_decay': float(best_row['weight_decay']),
+            'hidden_size': int(best_row['hidden_size']),
+        }
+        best_score = float(best_row['cv_f1_weighted'])
 
         log.info("--- Tuning Complete ---")
-        log.info(f"Best hyperparameters found: {study.best_params}")
-        log.info(f"Best value (weighted F1): {study.best_value:.4f}")
+        log.info("Leaderboard (sorted by CV f1_weighted desc, lower fold std, shallower L):\n" + trials_df.round(4).to_string(index=False))
+        log.info(
+            f"Best unique config (trial {int(best_row['trial_number'])}): "
+            f"{best_params} | CV f1_weighted={best_score:.4f}"
+        )
+
+        tuning_meta = {
+            'sampler': 'UniqueAdaptiveSampler(TPESampler)',
+            'tpe_kwargs': tpe_kwargs,
+            'selected_trial_number': int(best_row['trial_number']),
+            'selected_params': best_params,
+            'selected_cv_f1_weighted': best_score,
+            'search_space': {
+                'qml_model': candidate_models,
+                'n_layers': layer_values,
+                'learning_rate': lr_choices,
+                'weight_decay': wd_choices,
+                'hidden_size': hidden_choices,
+            },
+            'total_unique_combos': total_unique,
+            'n_completed_in_space': int(len(trials_df)),
+            'n_splits': n_splits,
+            'steps': tune_steps,
+            'validation_frac': float(args.validation_frac),
+            'validation_frequency': int(args.validation_frequency),
+            'max_tune_hours': args.max_tune_hours,
+            'random_state': int(RANDOM_STATE),
+            'journal_file': str(writable_journal_path),
+            'study_name': study_name,
+        }
+        summary_json_path = os.path.join(OUTPUT_DIR, 'tuning_summary.json')
+        with open(summary_json_path, 'w') as fh:
+            json.dump(tuning_meta, fh, indent=2)
 
         params_file = os.path.join(OUTPUT_DIR, 'best_metalearner_params.json')
         with open(params_file, 'w') as f:
-            json.dump(study.best_params, f, indent=4)
+            json.dump(best_params, f, indent=4)
         log.info(f"Saved best meta-learner parameters to '{params_file}'")
+        log.info(f"Saved leaderboard to '{trials_csv}' and tuning summary to '{summary_json_path}'")
 
     elif args.mode == 'train':
         log.info("--- Training Final Meta-Learner ---")
         params_path = os.path.join(OUTPUT_DIR, 'best_metalearner_params.json')
+        defaults = {
+            'qml_model': 'gated_reuploading',
+            'n_layers': 3,
+            'learning_rate': float(args.learning_rate),
+            'weight_decay': float(args.weight_decay),
+            'hidden_size': int(args.hidden_size),
+            'steps': 100,
+        }
         try:
             with open(params_path, 'r') as f:
-                params = json.load(f)
-            log.info(f"Loaded best parameters from '{params_path}': {json.dumps(params, indent=2)}")
+                loaded = json.load(f)
+            params = {**defaults, **loaded}
+            log.info(f"Loaded best parameters from '{params_path}': {json.dumps(loaded, indent=2)}")
         except FileNotFoundError:
             log.info(f"No '{params_path}' found; using CLI/default parameters directly.")
-            params = {'qml_model': 'gated_reuploading', 'n_layers': 3, 'learning_rate': 0.5, 'steps': 100}
+            params = dict(defaults)
 
-        if args.steps is not None:
-            params['steps'] = args.steps
-        if args.meta_model_type is not None:
-            params['qml_model'] = args.meta_model_type
-        if args.meta_n_layers is not None:
-            params['n_layers'] = args.meta_n_layers
-        if '--learning_rate' in sys.argv:
+        # Apply CLI overrides ONLY when the user explicitly passed that flag
+        if _flag_passed('--steps') and args.steps is not None:
+            params['steps'] = int(args.steps)
+        if _flag_passed('--meta_model_type') and args.meta_model_type is not None:
+            params['qml_model'] = str(args.meta_model_type)
+        if _flag_passed('--meta_n_layers') and args.meta_n_layers is not None:
+            params['n_layers'] = int(args.meta_n_layers)
+        if _flag_passed('--learning_rate'):
             params['learning_rate'] = float(args.learning_rate)
+        if _flag_passed('--weight_decay'):
+            params['weight_decay'] = float(args.weight_decay)
+        if _flag_passed('--hidden_size'):
+            params['hidden_size'] = int(args.hidden_size)
 
         # Preserve exact choice (do not overwrite non-gated 'standard'/'reuploading')
         model_cls, is_gated = _resolve_model_spec(params['qml_model'])
@@ -859,8 +1195,8 @@ def main():
             'learning_rate': float(params['learning_rate']),
             'steps': int(params['steps']),
             'n_classes': n_classes,
-            'hidden_size': args.hidden_size,
-            'weight_decay': args.weight_decay,
+            'hidden_size': int(params['hidden_size']),
+            'weight_decay': float(params['weight_decay']),
             'verbose': True,
             'checkpoint_dir': checkpoint_dir,
             'checkpoint_fallback_dir': args.checkpoint_fallback_dir,
@@ -875,6 +1211,7 @@ def main():
             'wandb_run_name': args.wandb_run_name or (
                 f"meta_train_{params['qml_model']}_q{n_qubits}"
                 f"_l{params['n_layers']}_lr{params['learning_rate']:.4g}"
+                f"_wd{params['weight_decay']:.4g}_h{params['hidden_size']}"
             ),
             'resume': args.resume,
         }
@@ -920,8 +1257,8 @@ def main():
             'n_layers': int(params['n_layers']),
             'learning_rate': float(params['learning_rate']),
             'steps': int(params['steps']),
-            'hidden_size': int(args.hidden_size),
-            'weight_decay': float(args.weight_decay),
+            'hidden_size': int(params['hidden_size']),
+            'weight_decay': float(params['weight_decay']),
             'validation_frac': float(args.validation_frac),
             'validation_frequency': int(args.validation_frequency),
             'random_state': int(RANDOM_STATE),
@@ -1019,6 +1356,9 @@ def main():
                 'is_gated': is_gated,
                 'n_qubits': n_qubits,
                 'n_layers': int(params['n_layers']),
+                'learning_rate': float(params['learning_rate']),
+                'weight_decay': float(params['weight_decay']),
+                'hidden_size': int(params['hidden_size']),
                 'n_test': n_te,
                 'n_correct': n_correct,
                 'accuracy': float(metrics['accuracy']),
