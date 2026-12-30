@@ -68,6 +68,23 @@ def _flag_passed(flag: str) -> bool:
     return any(a == flag or a.startswith(flag + '=') for a in sys.argv[1:])
 
 
+def _to_json_safe(obj):
+    """Recursively convert NumPy scalars/arrays and nested containers into JSON-safe Python types."""
+    if isinstance(obj, dict):
+        return {str(k): _to_json_safe(v) for k, v in obj.items()}
+    if isinstance(obj, (list, tuple)):
+        return [_to_json_safe(v) for v in obj]
+    if isinstance(obj, _np.ndarray):
+        return _to_json_safe(obj.tolist())
+    if isinstance(obj, (_np.floating, float)):
+        return float(obj)
+    if isinstance(obj, (_np.integer, int)) and not isinstance(obj, bool):
+        return int(obj)
+    if isinstance(obj, (_np.bool_, bool)):
+        return bool(obj)
+    return obj
+
+
 def _dist_values(dist):
     """Enumerate discrete values for a distribution, or return None if continuous."""
     if isinstance(dist, CategoricalDistribution):
@@ -745,10 +762,10 @@ def objective(
 
     predictions = model.predict(X_eval)
     metrics = compute_metrics(y_val.values, predictions, n_classes)
-    metrics_out = {k: float(v) for k, v in metrics.items()}
+    metrics_out = _to_json_safe(metrics)
     log.info(
         f"Trial {trial.number} (fold {fold_idx + 1}/{n_splits}): "
-        f"f1_weighted={metrics_out['f1_weighted']:.4f}, acc={metrics_out['accuracy']:.4f}"
+        f"f1_weighted={float(metrics_out['f1_weighted']):.4f}, acc={float(metrics_out['accuracy']):.4f}"
     )
 
     trial_dir = os.path.join(OUTPUT_DIR, f"trial_{trial.number}")
@@ -995,8 +1012,8 @@ def main():
                 )
                 fold_metrics_list.append({'fold': int(fold_idx), **fm})
 
-            f1_vals = [m['f1_weighted'] for m in fold_metrics_list]
-            acc_vals = [m['accuracy'] for m in fold_metrics_list]
+            f1_vals = [float(m['f1_weighted']) for m in fold_metrics_list]
+            acc_vals = [float(m['accuracy']) for m in fold_metrics_list]
             mean_f1w = float(_np.mean(f1_vals))
             std_f1w = float(_np.std(f1_vals, ddof=1)) if len(f1_vals) > 1 else 0.0
             mean_acc = float(_np.mean(acc_vals))
@@ -1012,12 +1029,12 @@ def main():
                 'cv_accuracy_std': std_acc,
                 'folds': fold_metrics_list,
             }
-            trial.set_user_attr('cv_summary', cv_summary)
+            trial.set_user_attr('cv_summary', _to_json_safe(cv_summary))
 
             trial_dir = os.path.join(OUTPUT_DIR, f"trial_{trial.number}")
             os.makedirs(trial_dir, exist_ok=True)
             with open(os.path.join(trial_dir, 'metrics.json'), 'w') as fh:
-                json.dump(cv_summary, fh, indent=2)
+                json.dump(_to_json_safe(cv_summary), fh, indent=2)
 
             log.info(
                 f"=== Trial {trial.number} Complete | {params['qml_model']} L={params['n_layers']} "
